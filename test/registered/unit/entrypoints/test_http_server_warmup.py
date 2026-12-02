@@ -124,6 +124,8 @@ class TestDisaggregationVlmWarmup(unittest.IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
                 return_value=[200, 200],
             ) as warmup,
+            # A warmup error kills the process tree, here pytest's.
+            patch.object(http_server, "kill_process_tree"),
         ):
             self.assertTrue(http_server._execute_server_warmup(server_args))
         warmup.assert_awaited_once()
