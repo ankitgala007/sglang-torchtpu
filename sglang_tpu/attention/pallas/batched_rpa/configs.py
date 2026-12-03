@@ -110,6 +110,13 @@ class KVLayout(enum.StrEnum):
     SEQ_ALONG_LANE = enum.auto()
 
 
+TOK_TOKENS = 256  # tokens per slice of the token-major store (transposed_out_tok)
+
+# ServingConfigs fields added after the shared kernels shipped: left out of the kernel
+# metadata at their defaults, so existing callers keep byte-identical kernels.
+OPT_IN_SERVE_DEFAULTS = {"muse_sptp": False}
+
+
 @dataclasses.dataclass(frozen=True)
 class ServingConfigs:
     """Serving config that can change depending on use cases."""
@@ -145,6 +152,49 @@ class ServingConfigs:
     ones_v: bool = False
     # Transposed scores with split fp8 q (see transposed.py), where use_transposed holds.
     transposed: bool = False
+    # The Muse Spark SP + TP prefill's tiles (muse_megakernel/prefill/sptp), the properties
+    # below: QK-normed scores (no running max), live query groups only, one fp8 Q^T, visible
+    # keys only on diagonal tiles, a token-major output slot, new KV only where present.
+    muse_sptp: bool = False
+
+    @property
+    def no_max(self) -> bool:
+        """Softmax without the running row max: scores must be bounded so exp cannot
+        overflow (QK-normed models). The transposed tile then streams key chunks."""
+        return self.muse_sptp
+
+    @property
+    def skip_pad_q(self) -> bool:
+        """no_max transposed tiles: a partial q block (a sequence's last) runs only its
+        skip_pad_q_group-token groups up to the last query; exact."""
+        return self.muse_sptp
+
+    @property
+    def skip_pad_q_group(self) -> int:
+        return 256
+
+    @property
+    def transposed_q_lo(self) -> bool:
+        """Transposed tile: Q^T carries an fp8 lo term (hi + lo ~ bf16 q); False: one fp8 q."""
+        return not self.muse_sptp
+
+    @property
+    def transposed_tri(self) -> bool:
+        """no_max transposed tile: a masked tile whose first query minus first key is a
+        multiple of gcd(bq, bkv) scores only its visible 128-key chunks; exact."""
+        return self.muse_sptp
+
+    @property
+    def transposed_out_tok(self) -> bool:
+        """Transposed tile: the output's KV head 0 slot holds the q block token major,
+        o[0] = [T, Hkv * G * head_dim] (head h = kv * G + g); slot 1 is left unwritten."""
+        return self.muse_sptp
+
+    @property
+    def guard_new_kv(self) -> bool:
+        """SEQ_ALONG_LANE: fetch, stitch and write back new KV only in blocks holding new
+        tokens (multi-row q blocks read wholly from the cache skip it)."""
+        return self.muse_sptp
 
     def __post_init__(self):
         if self.cache_only and self.attention_scope == AttentionScope.FULL:
@@ -501,11 +551,19 @@ class RpaConfigs:
         )
 
     @property
+    def tok_scratch_shape(self):
+        # one TOK_TOKENS-token slice of one KV head's transposed output
+        return (
+            TOK_TOKENS * self.aligned_num_q_heads_per_kv_head,
+            self.aligned_kv_head_dim,
+        )
+
+    @property
     def qt_scratch_shape(self):
-        # Q^T as fp8 hi and lo terms stacked along the contraction.
+        # Q^T as fp8 hi and lo terms stacked along the contraction (or hi alone).
         return (
             self.model.num_kv_heads,
-            2 * self.aligned_kv_head_dim,
+            (2 if self.serve.transposed_q_lo else 1) * self.aligned_kv_head_dim,
             self.block.bq_sz * self.aligned_num_q_heads_per_kv_head,
         )
 
@@ -649,6 +707,12 @@ class RpaConfigs:
                 f"Expected {self.block.bkv_sz=} to be a multiple of"
                 f" {self.serve.page_size=} when the kernel reads cached pages."
             )
+
+        if self.serve.no_max and (
+            self.model.has_attention_sink or self.serve.return_lse
+        ):
+            # The sink term and the LSE read the running max.
+            raise ValueError("no_max excludes attention_sink and return_lse.")
 
         num_lanes = pltpu.get_tpu_info().num_lanes
         if self.serve.return_lse and self.aligned_num_q_heads_per_kv_head > num_lanes:
