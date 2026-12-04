@@ -5770,20 +5770,6 @@ def _stationary_q_v2_process(
                 and sliding_window is None
                 and use_causal_mask
             )
-            tail_bkv_start = (
-                jnp.clip(
-                    processed_q_len // bkv_sz,
-                    start_bkv_idx,
-                    end_bkv_idx,
-                )
-                if use_prefix_fast
-                else start_bkv_idx
-            )
-            use_prefix_topk_inner = (
-                prefix_topk_ref is not None
-                and cu_qgrps_ref is not None
-                and prefix_topk_slices > 0
-            )
             use_static_sink_only = (
                 use_prefix_fast
                 and prefix_topk_slices <= 0
@@ -5797,8 +5783,27 @@ def _stationary_q_v2_process(
                 and (tq_sz == 256)
                 and probe != "nocompute"
             )
+            ssink_tail_off = (
+                prefix_topk_tail_local
+                if (use_static_sink_only and prefix_topk_tail_local > 0)
+                else 0
+            )
+            tail_bkv_start = (
+                jnp.clip(
+                    jnp.maximum(processed_q_len - ssink_tail_off, 0) // bkv_sz,
+                    start_bkv_idx,
+                    end_bkv_idx,
+                )
+                if use_prefix_fast
+                else start_bkv_idx
+            )
+            use_prefix_topk_inner = (
+                prefix_topk_ref is not None
+                and cu_qgrps_ref is not None
+                and prefix_topk_slices > 0
+            )
             n_qgrps_per_bq = actual_bq_sz // prefix_q_grp_sz
-            n_i32_topk = max(prefix_topk_slices // 4, 1)
+            n_i32_topk = cdiv(prefix_topk_slices, 4) if prefix_topk_slices > 0 else 1
             use_tail_g8_sparse = (
                 use_prefix_fast
                 and use_prefix_topk_inner
@@ -5893,7 +5898,7 @@ def _stationary_q_v2_process(
                     pk = prefix_topk_ref[base_off + j4]
                     for sh in (0, 8, 16, 24):
                         inds.append((pk >> sh) & 0xFF)
-                return tuple(inds)
+                return tuple(inds[:prefix_topk_slices])
 
             if use_prefix_fast:
 
@@ -5903,8 +5908,9 @@ def _stationary_q_v2_process(
                     acc_init=None,
                     l_init=None,
                     n_h_override: int | None = None,
+                    w_cols: int = 256,
                 ):
-                    """Evaluate sparse on-demand 2-half-slice chunks over tq=256 Q cols."""
+                    """Evaluate sparse on-demand 2-half-slice chunks over tq=256/512 Q cols."""
                     n_h_s = (
                         n_h_override
                         if n_h_override is not None
@@ -5930,15 +5936,15 @@ def _stationary_q_v2_process(
                             )[None, :, :]
                         return k_flat_s2[pl.ds(b0 * 128, 256)][None, :, :]
 
-                    use_zskip = acc_init is None and sq_kv_heads > 1
+                    use_zskip = acc_init is None and sq_kv_heads > 1 and n_h_s >= 4
                     qk_cur = _kq_dot(_k_pair(0), qt_256)
                     acc_cur = (
-                        jnp.zeros((1, 64, 256), jnp.float32)
+                        jnp.zeros((1, 64, w_cols), jnp.float32)
                         if (acc_init is None and not use_zskip)
                         else acc_init
                     )
                     l_cur = (
-                        jnp.zeros((1, 8, 256), jnp.float32)
+                        jnp.zeros((1, 8, w_cols), jnp.float32)
                         if (l_init is None and not use_zskip)
                         else l_init
                     )
@@ -5947,7 +5953,7 @@ def _stationary_q_v2_process(
                         pb = b0 - 2
                         for j in range(2):
                             qk_j = qk_cur[:, j * 128 : (j + 1) * 128, :]
-                            p_j, ps_j, psc_j = _sm_eval_w(qk_j, "none", 256, None)
+                            p_j, ps_j, psc_j = _sm_eval_w(qk_j, "none", w_cols, None)
                             v_j = _vp_scaled(vt_sub_ref[kv_sl, pb + j], p_j, psc_j)
                             if use_zskip and pb == 0 and j == 0:
                                 l_cur = ps_j
@@ -5959,7 +5965,7 @@ def _stationary_q_v2_process(
                     pb = n_h_s - 2
                     for j in range(2):
                         qk_j = qk_cur[:, j * 128 : (j + 1) * 128, :]
-                        p_j, ps_j, psc_j = _sm_eval_w(qk_j, "none", 256, None)
+                        p_j, ps_j, psc_j = _sm_eval_w(qk_j, "none", w_cols, None)
                         l_cur = l_cur + ps_j
                         acc_cur = acc_cur + _vp_scaled(
                             vt_sub_ref[kv_sl, pb + j], p_j, psc_j
@@ -6047,7 +6053,7 @@ def _stationary_q_v2_process(
                                         use_k64
                                         and tq_sz == 256
                                         and (prefix_static_sink_slices & 1) == 0
-                                        and prefix_static_sink_slices >= 4
+                                        and prefix_static_sink_slices >= 2
                                     ):
                                         acc_8h, l_8h = _eval_od_256(
                                             kv_h,
@@ -6250,67 +6256,70 @@ def _stationary_q_v2_process(
                                                             kv_h, k_i, h_ind[k_i]
                                                         )
 
-                                                def _eval_od_strip(i256, n_rows: int):
+                                                def _eval_od_strip(
+                                                    i256,
+                                                    n_rows: int,
+                                                    w_cols: int = 256,
+                                                    unroll_r: bool = True,
+                                                ):
                                                     t_sl_p = pl.ds(
-                                                        pl.multiple_of(i256 * 256, 256),
-                                                        256,
+                                                        pl.multiple_of(
+                                                            i256 * 256, 256
+                                                        ),
+                                                        w_cols,
                                                     )
+
+                                                    def _eval_one_r(kv_h, r_sl):
+                                                        if (
+                                                            use_k64
+                                                            and tq_sz == 256
+                                                            and (prefix_topk_slices & 1) == 0
+                                                            and prefix_topk_slices >= 2
+                                                        ):
+                                                            acc_8h, l_8h = _eval_od_256(
+                                                                kv_h,
+                                                                q_t_ref[r_sl, :, t_sl_p],
+                                                                None,
+                                                                None,
+                                                                w_cols=w_cols,
+                                                            )
+                                                        else:
+                                                            acc_8h, l_8h = _eval_mk128_head(
+                                                                kv_h,
+                                                                q_t_ref[r_sl, :, t_sl_p],
+                                                                None,
+                                                                0,
+                                                                num_s,
+                                                                ("none",) * num_s,
+                                                                h_indices=static_h_ind,
+                                                            )
+                                                        if static_first:
+                                                            l_ref[r_sl, :, t_sl_p] = l_8h
+                                                            acc_ref[r_sl, :, t_sl_p] = acc_8h
+                                                        else:
+                                                            l_ref[r_sl, :, t_sl_p] = jnp.where(
+                                                                is_first_bkv,
+                                                                l_8h,
+                                                                l_ref[r_sl, :, t_sl_p] + l_8h,
+                                                            )
+                                                            acc_ref[r_sl, :, t_sl_p] = jnp.where(
+                                                                is_first_bkv,
+                                                                acc_8h,
+                                                                acc_ref[r_sl, :, t_sl_p] + acc_8h,
+                                                            )
+
                                                     for kv_h in range(sq_kv_heads):
-                                                        for r_off in range(n_rows):
-                                                            r_idx = kv_h * 8 + r_off
-                                                            r_sl = slice(r_idx, r_idx + 1)
-                                                            if (
-                                                                use_k64
-                                                                and tq_sz == 256
-                                                                and (prefix_topk_slices & 1) == 0
-                                                                and prefix_topk_slices >= 4
-                                                            ):
-                                                                acc_8h, l_8h = _eval_od_256(
-                                                                    kv_h,
-                                                                    q_t_ref[r_sl, :, t_sl_p],
-                                                                    None,
-                                                                    None,
+                                                        if unroll_r:
+                                                            for r_off in range(n_rows):
+                                                                r_idx = kv_h * 8 + r_off
+                                                                _eval_one_r(kv_h, slice(r_idx, r_idx + 1))
+                                                        else:
+
+                                                            @pl.loop(0, n_rows, unroll=False)
+                                                            def _od_r_loop(r_off, kv_h=kv_h):
+                                                                _eval_one_r(
+                                                                    kv_h, pl.ds(kv_h * 8 + r_off, 1)
                                                                 )
-                                                                if static_first:
-                                                                    l_ref[r_sl, :, t_sl_p] = l_8h
-                                                                    acc_ref[r_sl, :, t_sl_p] = acc_8h
-                                                                else:
-                                                                    l_ref[r_sl, :, t_sl_p] = jnp.where(
-                                                                        is_first_bkv,
-                                                                        l_8h,
-                                                                        l_ref[r_sl, :, t_sl_p] + l_8h,
-                                                                    )
-                                                                    acc_ref[r_sl, :, t_sl_p] = jnp.where(
-                                                                        is_first_bkv,
-                                                                        acc_8h,
-                                                                        acc_ref[r_sl, :, t_sl_p] + acc_8h,
-                                                                    )
-                                                            else:
-                                                                acc_8h, l_8h = _eval_mk128_head(
-                                                                    kv_h,
-                                                                    q_t_ref[r_sl, :, t_sl_p],
-                                                                    None,
-                                                                    0,
-                                                                    num_s,
-                                                                    ("none",) * num_s,
-                                                                    h_indices=static_h_ind,
-                                                                )
-                                                                if static_first:
-                                                                    l_ref[r_sl, :, t_sl_p] = l_8h
-                                                                    acc_ref[r_sl, :, t_sl_p] = (
-                                                                        acc_8h
-                                                                    )
-                                                                else:
-                                                                    l_ref[r_sl, :, t_sl_p] = jnp.where(
-                                                                        is_first_bkv,
-                                                                        l_8h,
-                                                                        l_ref[r_sl, :, t_sl_p] + l_8h,
-                                                                    )
-                                                                    acc_ref[r_sl, :, t_sl_p] = jnp.where(
-                                                                        is_first_bkv,
-                                                                        acc_8h,
-                                                                        acc_ref[r_sl, :, t_sl_p] + acc_8h,
-                                                                    )
 
                                                 valid_g_od = jnp.clip(
                                                     valid_bq_rows - qgrp_row,
@@ -6319,14 +6328,43 @@ def _stationary_q_v2_process(
                                                 )
                                                 if use_direct_g8_256:
                                                     n_tq_od = cdiv(valid_g_od, 256)
+                                                    if (
+                                                        use_k64
+                                                        and tq_sz == 256
+                                                        and (prefix_topk_slices & 1) == 0
+                                                        and prefix_topk_slices >= 2
+                                                        and prefix_q_grp_sz >= 512
+                                                    ):
+                                                        n_pairs_od = n_tq_od // 2
 
-                                                    @pl.loop(0, n_tq_od, unroll=False)
-                                                    def _od_i256(loc_256):
-                                                        _eval_od_strip(
-                                                            qg_i * tq_per_qgrp
-                                                            + loc_256,
-                                                            8,
-                                                        )
+                                                        @pl.loop(0, n_pairs_od, unroll=False)
+                                                        def _od_i512(loc_512):
+                                                            _eval_od_strip(
+                                                                qg_i * tq_per_qgrp
+                                                                + 2 * loc_512,
+                                                                8,
+                                                                w_cols=512,
+                                                                unroll_r=True,
+                                                            )
+
+                                                        @pl.when((n_tq_od & 1) != 0)
+                                                        def _od_i512_tail():
+                                                            _eval_od_strip(
+                                                                qg_i * tq_per_qgrp
+                                                                + 2 * n_pairs_od,
+                                                                8,
+                                                                w_cols=256,
+                                                                unroll_r=False,
+                                                            )
+                                                    else:
+
+                                                        @pl.loop(0, n_tq_od, unroll=False)
+                                                        def _od_i256(loc_256):
+                                                            _eval_od_strip(
+                                                                qg_i * tq_per_qgrp
+                                                                + loc_256,
+                                                                8,
+                                                            )
                                                 else:
                                                     n_both_od = cdiv(
                                                         jnp.maximum(valid_g_od - 128, 0),
@@ -6859,17 +6897,20 @@ def _stationary_q_v2_process(
                                         ),
                                         jnp.int32(0),
                                     )
-                                    _run_slice_range(
-                                        q_first,
-                                        s_tail_lo_ss,
-                                        loc_hi,
-                                        s_tail_lo_ss,
-                                        loc_unm_hi,
-                                        global_first_s,
-                                        processed_kv_len,
-                                        effective_kv_len,
-                                        t_sl,
-                                    )
+
+                                    @pl.when(s_tail_lo_ss < loc_hi)
+                                    def _run_ss_tail():
+                                        _run_slice_range(
+                                            q_first,
+                                            s_tail_lo_ss,
+                                            loc_hi,
+                                            s_tail_lo_ss,
+                                            loc_unm_hi,
+                                            global_first_s,
+                                            processed_kv_len,
+                                            effective_kv_len,
+                                            t_sl,
+                                        )
                                 elif (
                                     use_prefix_topk_inner
                                     and prefix_topk_tail_local > 0
@@ -6923,17 +6964,20 @@ def _stationary_q_v2_process(
                                     s_tail_lo = jnp.where(
                                         do_tail_tk, dense_unm_lo, jnp.int32(0)
                                     )
-                                    _run_slice_range(
-                                        q_first,
-                                        s_tail_lo,
-                                        loc_hi,
-                                        s_tail_lo,
-                                        loc_unm_hi,
-                                        global_first_s,
-                                        processed_kv_len,
-                                        effective_kv_len,
-                                        t_sl,
-                                    )
+
+                                    @pl.when(s_tail_lo < loc_hi)
+                                    def _run_tk_tail():
+                                        _run_slice_range(
+                                            q_first,
+                                            s_tail_lo,
+                                            loc_hi,
+                                            s_tail_lo,
+                                            loc_unm_hi,
+                                            global_first_s,
+                                            processed_kv_len,
+                                            effective_kv_len,
+                                            t_sl,
+                                        )
                                 else:
                                     _run_slice_range(
                                         q_first,
@@ -7507,6 +7551,27 @@ def _prefix_score_kernel(
             ]
 
         inv_kp_bf16 = jnp.bfloat16(1.0 / float(topk_kpool))
+        _d2_pool_mat = (
+            jnp.where(
+                lax.broadcasted_iota(jnp.int32, (n_k_per_h, 128), 1) // topk_kpool
+                == lax.broadcasted_iota(jnp.int32, (n_k_per_h, 128), 0),
+                inv_kp_bf16,
+                jnp.bfloat16(0.0),
+            )
+            if (kv_pack_dense2 and topk_kpool in (2, 4, 8))
+            else None
+        )
+        _bd4_pool_mat = (
+            jnp.where(
+                lax.broadcasted_iota(jnp.int32, (n_k_per_h, 64), 1)
+                // (topk_kpool // 2)
+                == lax.broadcasted_iota(jnp.int32, (n_k_per_h, 64), 0),
+                inv_kp_bf16,
+                jnp.bfloat16(0.0),
+            )
+            if (kv_pack_bd4 and topk_kpool in (4, 8))
+            else None
+        )
         u_k_s = 8 if (num_s % 8) == 0 else (4 if (num_s % 4) == 0 else 1)
         u_k_h = (
             8
@@ -7528,22 +7593,23 @@ def _prefix_score_kernel(
                 def _up_bd4_pool(s_grp):
                     for _u in range(u_k_s):
                         s_loc = u_k_s * s_grp + _u
-                        acc_k = jnp.zeros((n_k_per_h, 128), jnp.bfloat16)
-                        for off_p in range(bd4_stride):
-                            p_u = _bkv_slice_u32(
-                                kv_u32_all,
-                                s_loc * 64 + off_p,
-                                n_k_per_h,
-                                bd4_stride,
-                            )
-                            acc_k = acc_k + pltpu.bitcast(
-                                p_u.astype(jnp.uint8), kv_dtype
-                            ).astype(jnp.bfloat16)
-                            acc_k = acc_k + pltpu.bitcast(
-                                (p_u >> jnp.uint32(16)).astype(jnp.uint8),
-                                kv_dtype,
-                            ).astype(jnp.bfloat16)
-                        avg_f8 = (inv_kp_bf16 * acc_k).astype(kv_dtype)
+                        p_u = _bkv_slice_u32(kv_u32_all, s_loc * 64, 64)
+                        lo_bf = pltpu.bitcast(
+                            p_u.astype(jnp.uint8), kv_dtype
+                        ).astype(jnp.bfloat16)
+                        hi_bf = pltpu.bitcast(
+                            (p_u >> jnp.uint32(16)).astype(jnp.uint8),
+                            kv_dtype,
+                        ).astype(jnp.bfloat16)
+                        sum_lh = lo_bf + hi_bf
+                        if bd4_stride == 1:
+                            avg_f8 = (inv_kp_bf16 * sum_lh).astype(kv_dtype)
+                        else:
+                            avg_f8 = lax.dot(
+                                _bd4_pool_mat,
+                                sum_lh,
+                                preferred_element_type=jnp.float32,
+                            ).astype(kv_dtype)
                         k_k1_ref[0, 2 * s_loc] = avg_f8[:, :64]
                         k_k1_ref[0, 2 * s_loc + 1] = avg_f8[:, 64:]
                         if sq_kv_heads > 1:
@@ -7591,24 +7657,24 @@ def _prefix_score_kernel(
                 def _up_d2_pool(s_grp):
                     for _u in range(u_k_s):
                         s_loc = u_k_s * s_grp + _u
-                        acc_ev = jnp.zeros((n_k_per_h, 128), jnp.bfloat16)
-                        acc_od = jnp.zeros((n_k_per_h, 128), jnp.bfloat16)
-                        for off_p in range(topk_kpool):
-                            p_u = _bkv_slice_u32(
-                                kv_u32_all,
-                                s_loc * 128 + off_p,
-                                n_k_per_h,
-                                topk_kpool,
-                            )
-                            acc_ev = acc_ev + pltpu.bitcast(
-                                p_u.astype(jnp.uint8), kv_dtype
-                            ).astype(jnp.bfloat16)
-                            acc_od = acc_od + pltpu.bitcast(
-                                (p_u >> jnp.uint32(16)).astype(jnp.uint8),
-                                kv_dtype,
-                            ).astype(jnp.bfloat16)
-                        ev_f8 = (inv_kp_bf16 * acc_ev).astype(kv_dtype)
-                        od_f8 = (inv_kp_bf16 * acc_od).astype(kv_dtype)
+                        p_u = _bkv_slice_u32(kv_u32_all, s_loc * 128, 128)
+                        ev_bf = pltpu.bitcast(
+                            p_u.astype(jnp.uint8), kv_dtype
+                        ).astype(jnp.bfloat16)
+                        od_bf = pltpu.bitcast(
+                            (p_u >> jnp.uint32(16)).astype(jnp.uint8),
+                            kv_dtype,
+                        ).astype(jnp.bfloat16)
+                        ev_f8 = lax.dot(
+                            _d2_pool_mat,
+                            ev_bf,
+                            preferred_element_type=jnp.float32,
+                        ).astype(kv_dtype)
+                        od_f8 = lax.dot(
+                            _d2_pool_mat,
+                            od_bf,
+                            preferred_element_type=jnp.float32,
+                        ).astype(kv_dtype)
                         k_k1_ref[0, 2 * s_loc] = ev_f8[:, :64]
                         k_k1_ref[0, 2 * s_loc + 1] = od_f8[:, :64]
                         if sq_kv_heads > 1:
@@ -8623,17 +8689,19 @@ def _prefix_score_kernel(
                                         m_kq = jnp.where(
                                             col_ok_bat, m_kq, neg_f32
                                         )
+                                        m_hw_all = m_kq.reshape(
+                                            (kp_eff, topk_gqa_batch, w_q)
+                                        )
+                                        if w_q == 512:
+                                            m_hw_all = jnp.maximum(
+                                                m_hw_all[:, :, :256],
+                                                m_hw_all[:, :, 256:],
+                                            )
+                                        m_red = jnp.max(m_hw_all, axis=2)
                                         for hi in range(topk_gqa_batch):
-                                            m_hw = m_kq[
-                                                :, hi * w_q : (hi + 1) * w_q
-                                            ]
-                                            if w_q == 512:
-                                                m_hw = jnp.maximum(
-                                                    m_hw[:, :256], m_hw[:, 256:]
-                                                )
                                             head_chunks[
                                                 bi * topk_gqa_batch + hi
-                                            ].append(jnp.max(m_hw, axis=1))
+                                            ].append(m_red[:, hi])
                                 row_vecs = [
                                     jnp.concatenate(head_chunks[qh], axis=0)
                                     for qh in range(8)
@@ -8770,12 +8838,13 @@ def _prefix_score_kernel(
                         )
                         min_k = jnp.int32(-2147483648)
                         out_tk = jnp.zeros((8, 128), jnp.int32)
-                        n_tk_w = topk_slices // 4
+                        n_tk_w = cdiv(topk_slices, 4)
+                        n_pack_b = topk_slices if topk_slices < 4 else 4
 
                         def _tk_word_1pass(w_idx, state):
                             ck, co = state
                             word = jnp.zeros((8,), jnp.uint32)
-                            for b_i in range(4):
+                            for b_i in range(n_pack_b):
                                 best = jnp.max(ck, axis=1)
                                 idx = jnp.int32(255) - (best & jnp.int32(0xFF))
                                 ck = jnp.where(
@@ -11739,8 +11808,14 @@ def _ragged_paged_attention_kernel_loop(
                 and sliding_window is None
                 and use_causal_mask
             ):
+                ss_off_bkv = (
+                    prefix_topk_tail_local
+                    if prefix_topk_tail_local > 0
+                    else 0
+                )
                 cur_tail_n = jnp.clip(
-                    (kv_q_gap + bq_idx * actual_bq_sz) // bkv_sz,
+                    jnp.maximum(kv_q_gap + bq_idx * actual_bq_sz - ss_off_bkv, 0)
+                    // bkv_sz,
                     0,
                     num_bkv,
                 )
@@ -14938,7 +15013,7 @@ def ragged_paged_attention(
             and (pages_per_seq * page_size) > bkv_sz
             and _prefill_topk_slices > 0
             and _prefill_topk_slices < num_h_per_bkv
-            and _prefill_topk_slices % 4 == 0
+            and (_prefill_topk_slices == 2 or _prefill_topk_slices % 4 == 0)
             and eff_qs_topk in (1, 2, 4, 8, 16, 32, 64)
             and w_q_topk in (128, 256, 512)
             and probe is None
@@ -15144,16 +15219,24 @@ def ragged_paged_attention(
 
             if topk_in_kernel_eff:
                 prefix_topk_packed = sc_hbm_out[
-                    :, :, :sq_kv_heads, : (_prefill_topk_slices // 4)
+                    :, :, :sq_kv_heads, : cdiv(_prefill_topk_slices, 4)
                 ].reshape(-1)
             else:
                 sc_active = sc_hbm_out[:, :, :sq_kv_heads, :num_h_per_bkv]
                 _, top_idx = lax.top_k(sc_active, _prefill_topk_slices, is_stable=False)
-                top_u8 = top_idx.astype(jnp.uint32).reshape(
+                n_i32_out = cdiv(_prefill_topk_slices, 4)
+                top_u8_raw = top_idx.astype(jnp.uint32)
+                if _prefill_topk_slices % 4 != 0:
+                    pad_c = n_i32_out * 4 - _prefill_topk_slices
+                    top_u8_raw = jnp.pad(
+                        top_u8_raw,
+                        ((0, 0), (0, 0), (0, 0), (0, pad_c)),
+                    )
+                top_u8 = top_u8_raw.reshape(
                     max_q_grps_topk,
                     max_bkv_topk,
                     sq_kv_heads,
-                    _prefill_topk_slices // 4,
+                    n_i32_out,
                     4,
                 )
                 prefix_topk_packed = (
